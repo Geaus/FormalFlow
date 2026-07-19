@@ -1,0 +1,183 @@
+#!/usr/bin/env python
+from __future__ import annotations
+
+import argparse
+import json
+import statistics
+from pathlib import Path
+from typing import Any
+
+
+METHODS = [
+    ("FormalFlow", "experiments", "formalflow"),
+    ("Greedy Search", "baselines", "baseline_greedy"),
+    ("Direct-LLM", "baselines", "baseline_direct"),
+    ("Compositio_Prompto", "baselines", "baseline_rag"),
+    ("WorkTeam", "baselines", "baseline_workteam"),
+    ("LLM+SMT Feedback", "baselines", "baseline_llm_check"),
+]
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Generate mean±std table for temperature baseline comparison.")
+    parser.add_argument("--output-root", type=Path, default=Path("outputs/temperature_baseline_comparison"))
+    parser.add_argument("--temperature", type=float, default=0.2)
+    parser.add_argument("--seeds", nargs="+", type=int, default=[42, 43, 44, 45, 46])
+    parser.add_argument("--output", type=Path, help="LaTeX table output path.")
+    parser.add_argument("--data-output", type=Path, help="JSON summary output path.")
+    args = parser.parse_args()
+
+    temp_label = _temp_label(args.temperature)
+    rows = []
+    raw: dict[str, Any] = {
+        "temperature": args.temperature,
+        "seeds": args.seeds,
+        "methods": {},
+    }
+
+    for method_name, group, prefix in METHODS:
+        method_records = _load_method_records(args.output_root, group, prefix, temp_label, args.seeds)
+        raw["methods"][method_name] = method_records
+        for dataset in ("HSC", "TravelPlanner"):
+            records = [item for item in method_records if item.get("dataset") == dataset]
+            if not records:
+                continue
+            rows.append(_aggregate_row(method_name, dataset, records))
+
+    tex = _latex_table(rows, args.temperature, args.seeds)
+
+    output = args.output or args.output_root / "tables" / f"temperature_baseline_comparison_temp{temp_label}.tex"
+    data_output = args.data_output or args.output_root / "tables" / f"temperature_baseline_comparison_temp{temp_label}.json"
+    output.parent.mkdir(parents=True, exist_ok=True)
+    data_output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text(tex + "\n", encoding="utf-8")
+    data_output.write_text(json.dumps({"rows": rows, **raw}, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    print(f"Wrote {output}")
+    print(f"Wrote {data_output}")
+
+
+def _load_method_records(output_root: Path, group: str, prefix: str, temp_label: str, seeds: list[int]) -> list[dict[str, Any]]:
+    records = []
+    for seed in seeds:
+        metrics_path = output_root / group / f"{prefix}_temp{temp_label}_seed{seed}" / "evaluation" / "metrics.json"
+        if not metrics_path.exists():
+            print(f"Missing metrics: {metrics_path}")
+            continue
+        metrics = json.loads(metrics_path.read_text(encoding="utf-8"))
+        for result in metrics.get("results", []):
+            row = dict(result)
+            row["seed"] = seed
+            row["metrics_path"] = str(metrics_path)
+            records.append(row)
+    return records
+
+
+def _aggregate_row(method: str, dataset: str, records: list[dict[str, Any]]) -> dict[str, Any]:
+    return {
+        "dataset": dataset,
+        "method": method,
+        "runs": len(records),
+        "delivery": _mean_std(records, "delivery_rate"),
+        "validity": _mean_std(records, "validity_rate"),
+        "hard_all": _mean_std_nested(records, ["hard_constraints", "all_pass_rate"]),
+        "cs_all": _mean_std_nested(records, ["commonsense_constraints", "all_pass_rate"]),
+        "final": _mean_std(records, "final_success_rate"),
+        "semantic": _mean_std_nested(records, ["hsc_metrics", "workflow_semantic_similarity", "average"]),
+        "qos": _mean_std_nested(records, ["hsc_metrics", "qos_objective", "average"]),
+        "tokens": _mean_std(records, "avg_tokens"),
+    }
+
+
+def _mean_std(records: list[dict[str, Any]], key: str) -> dict[str, float | int | None]:
+    return _stats([item.get(key) for item in records])
+
+
+def _mean_std_nested(records: list[dict[str, Any]], path: list[str]) -> dict[str, float | int | None]:
+    values = []
+    for item in records:
+        cursor: Any = item
+        for key in path:
+            if cursor is None:
+                break
+            cursor = cursor.get(key) if isinstance(cursor, dict) else None
+        values.append(cursor)
+    return _stats(values)
+
+
+def _stats(values: list[Any]) -> dict[str, float | int | None]:
+    numeric = [float(value) for value in values if value is not None]
+    if not numeric:
+        return {"mean": None, "std": None, "n": 0}
+    std = statistics.stdev(numeric) if len(numeric) >= 2 else 0.0
+    return {"mean": statistics.mean(numeric), "std": std, "n": len(numeric)}
+
+
+def _latex_table(rows: list[dict[str, Any]], temperature: float, seeds: list[int]) -> str:
+    body = "\n".join(_latex_row(row) for row in _sort_rows(rows))
+    seed_text = ", ".join(str(seed) for seed in seeds)
+    return rf"""% Auto-generated by scripts/generate_temperature_baseline_table.py.
+\begin{{table*}}[t]
+\centering
+\caption{{Stochastic baseline comparison at temperature {temperature:g}. Results are reported as mean $\pm$ standard deviation over five runs with seeds {seed_text}.}}
+\label{{tab:temperature-baseline-comparison}}
+\resizebox{{\textwidth}}{{!}}{{
+\begin{{tabular}}{{llcccccccc}}
+\toprule
+Dataset & Method & Deliv. & Valid. & Hard-All & CS-All & Final & Sem. & QoS & Tokens \\
+\midrule
+{body}
+\bottomrule
+\end{{tabular}}}}
+\end{{table*}}"""
+
+
+def _latex_row(row: dict[str, Any]) -> str:
+    return (
+        f"{row['dataset']} & {row['method']} & "
+        f"{_fmt_pm(row['delivery'])} & "
+        f"{_fmt_pm(row['validity'])} & "
+        f"{_fmt_pm(row['hard_all'])} & "
+        f"{_fmt_pm(row['cs_all'])} & "
+        f"{_fmt_pm(row['final'])} & "
+        f"{_fmt_pm(row['semantic'])} & "
+        f"{_fmt_pm(row['qos'])} & "
+        f"{_fmt_pm(row['tokens'], digits=0)} \\\\"
+    )
+
+
+def _fmt_pm(stats: dict[str, float | int | None], digits: int = 3) -> str:
+    mean = stats.get("mean")
+    std = stats.get("std")
+    if mean is None or std is None:
+        return "--"
+    if digits == 0:
+        return rf"{mean:.0f} $\pm$ {std:.0f}"
+    return rf"{mean:.{digits}f} $\pm$ {std:.{digits}f}"
+
+
+def _sort_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return sorted(rows, key=lambda row: (_dataset_order(row["dataset"]), _method_order(row["method"])))
+
+
+def _dataset_order(dataset: str) -> int:
+    return {"HSC": 0, "TravelPlanner": 1}.get(str(dataset), 99)
+
+
+def _method_order(method: str) -> int:
+    order = {
+        "Greedy Search": 0,
+        "Direct-LLM": 1,
+        "Compositio_Prompto": 2,
+        "WorkTeam": 3,
+        "LLM+SMT Feedback": 4,
+        "FormalFlow": 99,
+    }
+    return order.get(str(method), 50)
+
+
+def _temp_label(value: float) -> str:
+    return str(value).replace("-", "m").replace(".", "p")
+
+
+if __name__ == "__main__":
+    main()

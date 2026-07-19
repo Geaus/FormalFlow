@@ -1,0 +1,44 @@
+# Upstream raw datasets are downloaded locally and never redistributed.
+dataset/HSC/source/
+dataset/TravelPlanner/source/
+
+# Large generated dataset artifacts. Keep the compact requirements.json files.
+dataset/HSC/requirements.full.json
+dataset/HSC/embeddings/
+
+# macOS metadata from downloaded archives.
+.DS_Store
+**/.DS_Store
+
+# Python runtime, test, and type-checker caches.
+__pycache__/
+**/__pycache__/
+*.pyc
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Python packaging metadata.
+*.egg-info/
+build/
+dist/
+
+# Virtual environments and local environment/secrets.
+.venv/
+venv/
+.env
+.env.*
+!.env.example
+
+# Experiment outputs, trajectories, reports, tables, and checkpoints.
+outputs/
+
+# Local model downloads.
+models/
+
+# Editor metadata.
+.idea/
+.vscode/
+*.swp
